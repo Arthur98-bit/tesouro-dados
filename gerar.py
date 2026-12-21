@@ -1,49 +1,52 @@
 """
 Robô do Tesouro Direto — Minhas Finanças
 
-Baixa o arquivo oficial "Taxas dos Títulos Ofertados pelo Tesouro Direto"
-(Tesouro Transparente, dados abertos) e gera um tesouro.json pequeno com:
-  - os títulos à venda na data mais recente (taxa e preço);
-  - o histórico da taxa de compra dos últimos ~90 dias de cada título.
+Gera um tesouro.json pequeno com os títulos à venda (taxa e preço) e o
+histórico da taxa de compra dos últimos ~90 dias de cada título.
+
+Fontes (oficiais), na ordem:
+  1. Site do Tesouro Direto (B3): /o/rentabilidade/investir — taxas do dia.
+     O histórico é montado guardando um ponto por dia no próprio tesouro.json.
+  2. Tesouro Transparente (dados abertos): CSV com o histórico completo.
 
 Roda no GitHub Actions (ver .github/workflows/atualizar.yml). Só usa a
 biblioteca padrão do Python.
-Fonte: Tesouro Nacional / Tesouro Transparente.
 """
 
 import csv
 import io
 import json
+import os
+import re
 import sys
 import unicodedata
 import urllib.request
 from datetime import date, datetime, timedelta
 
-DATASET = "df56aa42-484a-4a59-8184-7676580c81e3"
-CKAN = f"https://www.tesourotransparente.gov.br/ckan/api/3/action/package_show?id={DATASET}"
-URL_PADRAO = (
+URL_TD = "https://www.tesourodireto.com.br/o/rentabilidade/investir"
+URL_CSV = (
     "https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3"
     "/resource/796d2059-14e9-44e3-80c9-2d9e30b405c1/download/precotaxatesourodireto.csv"
 )
+ARQUIVO = "tesouro.json"
 DIAS_HISTORICO = 90
+CABECALHOS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "pt-BR,pt;q=0.9",
+    "Referer": "https://www.tesourodireto.com.br/produtos/dados-sobre-titulos/rendimento-dos-titulos",
+}
 
 
-def baixar(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "minhas-financas-robo/1.0"})
-    with urllib.request.urlopen(req, timeout=180) as r:
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def baixar(url: str, timeout: int = 60) -> bytes:
+    req = urllib.request.Request(url, headers=CABECALHOS)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
-
-
-def url_do_csv() -> str:
-    """Descobre o link atual do CSV pela API do portal (cai no link conhecido se falhar)."""
-    try:
-        dados = json.loads(baixar(CKAN))
-        for res in dados["result"]["resources"]:
-            if (res.get("format") or "").upper() == "CSV":
-                return res["url"]
-    except Exception as e:  # noqa: BLE001
-        print(f"Aviso: não consegui consultar o CKAN ({e}); usando o link conhecido.")
-    return URL_PADRAO
 
 
 def sem_acento(s: str) -> str:
@@ -51,29 +54,8 @@ def sem_acento(s: str) -> str:
     return "".join(c for c in s if not unicodedata.combining(c)).lower().strip()
 
 
-def decodificar(conteudo: bytes) -> str:
-    for cod in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            return conteudo.decode(cod)
-        except UnicodeDecodeError:
-            continue
-    return conteudo.decode("latin-1", errors="replace")
-
-
-def num(v: str) -> float:
-    v = (v or "").strip().replace(".", "").replace(",", ".")
-    try:
-        return float(v)
-    except ValueError:
-        return 0.0
-
-
-def data_br(v: str) -> date:
-    return datetime.strptime(v.strip(), "%d/%m/%Y").date()
-
-
-def indexador(tipo: str) -> str:
-    t = sem_acento(tipo)
+def indexador(nome: str) -> str:
+    t = sem_acento(nome)
     if "selic" in t:
         return "selic"
     if "igp" in t:
@@ -85,6 +67,64 @@ def indexador(tipo: str) -> str:
     return "outro"
 
 
+def num_br(v: str) -> float:
+    v = (v or "").strip().replace(".", "").replace(",", ".")
+    try:
+        return float(v)
+    except ValueError:
+        return 0.0
+
+
+def taxa_do_texto(texto: str) -> float:
+    """'SELIC + 0,1068%' -> 0.1068 ; 'IPCA + 7,44%' -> 7.44 ; '13,55%' -> 13.55"""
+    achados = re.findall(r"(-?\d+(?:\.\d{3})*,\d+|-?\d+)\s*%", texto or "")
+    return num_br(achados[-1]) if achados else 0.0
+
+
+# ------------------------- Fonte 1: site do Tesouro Direto -------------------------
+
+def titulos_do_site() -> tuple[date, list[dict]]:
+    dados = json.loads(baixar(URL_TD, timeout=40))
+    lista = []
+    for chave, itens in dados.items():
+        if not isinstance(itens, list):
+            continue
+        for b in itens:
+            nome = (b.get("treasuryBondName") or "").strip()
+            taxa_txt = b.get("investmentProfitabilityIndexerName") or ""
+            preco = float(b.get("unitaryInvestmentValue") or 0)
+            if not nome or preco <= 0 or not taxa_txt:
+                continue  # título sem venda no momento
+            lista.append({
+                "nome": nome,
+                "tipo": re.sub(r"\s+\d{4}$", "", nome),
+                "indexador": indexador(nome),
+                "vencimento": (b.get("maturityDate") or "")[:10],
+                "taxaCompra": taxa_do_texto(taxa_txt),
+                "taxaVenda": taxa_do_texto(b.get("redemptionProfitabilityFeeIndexerName") or ""),
+                "precoCompra": preco,
+                "precoVenda": float(b.get("unitaryRedemptionValue") or 0),
+                "jurosSemestrais": (b.get("typeReceiptInterest") or "") == "S",
+            })
+    if not lista:
+        raise RuntimeError("O site do Tesouro Direto não retornou títulos")
+    datas = [b.get("lastMarketPricingDate") for v in dados.values() if isinstance(v, list) for b in v]
+    datas = [d for d in datas if d]
+    dia = datetime.fromisoformat(max(datas)[:19]).date() if datas else date.today()
+    return dia, lista
+
+
+# ------------------------- Fonte 2: CSV do Tesouro Transparente -------------------------
+
+def decodificar(conteudo: bytes) -> str:
+    for cod in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return conteudo.decode(cod)
+        except UnicodeDecodeError:
+            continue
+    return conteudo.decode("latin-1", errors="replace")
+
+
 def coluna(cabecalho: list[str], *partes: str) -> int:
     norm = [sem_acento(c) for c in cabecalho]
     for i, c in enumerate(norm):
@@ -93,78 +133,87 @@ def coluna(cabecalho: list[str], *partes: str) -> int:
     raise KeyError(f"Coluna com {partes} não encontrada em {cabecalho}")
 
 
-def gerar(csv_texto: str) -> dict:
-    leitor = csv.reader(io.StringIO(csv_texto), delimiter=";")
+def titulos_do_csv() -> tuple[date, list[dict], dict]:
+    texto = decodificar(baixar(URL_CSV, timeout=120))
+    leitor = csv.reader(io.StringIO(texto), delimiter=";")
     cab = next(leitor)
-    i_tipo = coluna(cab, "tipo")
-    i_venc = coluna(cab, "vencimento")
-    i_base = coluna(cab, "data base")
-    i_tx_c = coluna(cab, "taxa compra")
-    i_tx_v = coluna(cab, "taxa venda")
-    i_pu_c = coluna(cab, "pu compra")
-    i_pu_v = coluna(cab, "pu venda")
+    it, iv, ib = coluna(cab, "tipo"), coluna(cab, "vencimento"), coluna(cab, "data base")
+    itc, itv = coluna(cab, "taxa compra"), coluna(cab, "taxa venda")
+    ipc, ipv = coluna(cab, "pu compra"), coluna(cab, "pu venda")
+    dbr = lambda v: datetime.strptime(v.strip(), "%d/%m/%Y").date()  # noqa: E731
 
     linhas = []
     for row in leitor:
-        if len(row) <= max(i_tipo, i_venc, i_base, i_tx_c, i_tx_v, i_pu_c, i_pu_v):
-            continue
         try:
-            linhas.append({
-                "tipo": row[i_tipo].strip(),
-                "venc": data_br(row[i_venc]),
-                "base": data_br(row[i_base]),
-                "txc": num(row[i_tx_c]),
-                "txv": num(row[i_tx_v]),
-                "puc": num(row[i_pu_c]),
-                "puv": num(row[i_pu_v]),
-            })
-        except ValueError:
+            linhas.append((row[it].strip(), dbr(row[iv]), dbr(row[ib]),
+                           num_br(row[itc]), num_br(row[itv]), num_br(row[ipc]), num_br(row[ipv])))
+        except (ValueError, IndexError):
             continue
-
-    if not linhas:
-        raise RuntimeError("CSV sem linhas válidas")
-
-    ultima = max(l["base"] for l in linhas)
+    ultima = max(l[2] for l in linhas)
     corte = ultima - timedelta(days=DIAS_HISTORICO)
+    titulos, hist = [], {}
+    for tipo, venc, base, txc, txv, puc, puv in linhas:
+        nome = f"{tipo} {venc.year}"
+        if base >= corte and txc > 0:
+            hist.setdefault(nome, {})[base.isoformat()] = txc
+        if base == ultima and txc > 0 and puc > 0:
+            titulos.append({
+                "nome": nome, "tipo": tipo, "indexador": indexador(tipo),
+                "vencimento": venc.isoformat(), "taxaCompra": txc, "taxaVenda": txv,
+                "precoCompra": puc, "precoVenda": puv,
+                "jurosSemestrais": "semestr" in sem_acento(tipo),
+            })
+    return ultima, titulos, hist
 
-    # Títulos à venda na data mais recente (taxa de compra > 0).
-    atuais = [l for l in linhas if l["base"] == ultima and l["txc"] > 0 and l["puc"] > 0]
 
-    historico: dict[tuple, list] = {}
-    for l in linhas:
-        if l["base"] >= corte and l["txc"] > 0:
-            historico.setdefault((l["tipo"], l["venc"]), []).append((l["base"], l["txc"]))
+# ------------------------- Montagem -------------------------
 
-    titulos = []
-    for l in sorted(atuais, key=lambda x: (indexador(x["tipo"]), x["tipo"], x["venc"])):
-        hist = sorted(historico.get((l["tipo"], l["venc"]), []))
-        titulos.append({
-            "nome": f'{l["tipo"]} {l["venc"].year}',
-            "tipo": l["tipo"],
-            "indexador": indexador(l["tipo"]),
-            "vencimento": l["venc"].isoformat(),
-            "taxaCompra": l["txc"],
-            "taxaVenda": l["txv"],
-            "precoCompra": l["puc"],
-            "precoVenda": l["puv"],
-            "historico": [[d.isoformat(), t] for d, t in hist],
-        })
-
-    return {
-        "atualizado": ultima.isoformat(),
-        "geradoEm": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
-        "fonte": "Tesouro Nacional / Tesouro Transparente",
-        "titulos": titulos,
-    }
+def historico_anterior() -> dict:
+    """Lê o tesouro.json anterior para continuar o histórico de cada título."""
+    if not os.path.exists(ARQUIVO):
+        return {}
+    try:
+        with open(ARQUIVO, encoding="utf-8") as f:
+            antigo = json.load(f)
+        return {t["nome"]: {d: v for d, v in t.get("historico", [])} for t in antigo.get("titulos", [])}
+    except Exception as e:  # noqa: BLE001
+        log(f"Aviso: não li o tesouro.json anterior ({e})")
+        return {}
 
 
 def main() -> int:
-    url = url_do_csv()
-    print(f"Baixando {url}")
-    dados = gerar(decodificar(baixar(url)))
-    with open("tesouro.json", "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, separators=(",", ":"))
-    print(f'OK: {len(dados["titulos"])} títulos à venda em {dados["atualizado"]}')
+    hist = historico_anterior()
+    fonte = ""
+    try:
+        log(f"Fonte 1: {URL_TD}")
+        dia, titulos = titulos_do_site()
+        fonte = "Tesouro Direto (tesourodireto.com.br)"
+    except Exception as e1:  # noqa: BLE001
+        log(f"Fonte 1 falhou: {e1}")
+        log(f"Fonte 2: {URL_CSV}")
+        dia, titulos, hist_csv = titulos_do_csv()
+        for nome, pontos in hist_csv.items():
+            hist.setdefault(nome, {}).update(pontos)
+        fonte = "Tesouro Nacional / Tesouro Transparente"
+
+    corte = (dia - timedelta(days=DIAS_HISTORICO)).isoformat()
+    for t in titulos:
+        pontos = hist.setdefault(t["nome"], {})
+        pontos[dia.isoformat()] = t["taxaCompra"]
+        t["historico"] = [[d, v] for d, v in sorted(pontos.items()) if d >= corte]
+
+    ordem = {"selic": 0, "prefixado": 1, "ipca": 2, "igpm": 3, "outro": 4}
+    titulos.sort(key=lambda t: (ordem.get(t["indexador"], 9), t["tipo"], t["vencimento"]))
+
+    saida = {
+        "atualizado": dia.isoformat(),
+        "geradoEm": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        "fonte": fonte,
+        "titulos": titulos,
+    }
+    with open(ARQUIVO, "w", encoding="utf-8") as f:
+        json.dump(saida, f, ensure_ascii=False, separators=(",", ":"))
+    log(f"OK: {len(titulos)} títulos em {dia.isoformat()} (fonte: {fonte})")
     return 0
 
 
