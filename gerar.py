@@ -98,7 +98,8 @@ def titulos_do_site() -> tuple[date, list[dict]]:
             lista.append({
                 "nome": nome,
                 "tipo": re.sub(r"\s+\d{4}$", "", nome),
-                "indexador": indexador(nome),
+                # O texto da taxa ajuda a classificar (ex.: Tesouro Reserva = "SELIC").
+                "indexador": indexador(f"{nome} {taxa_txt}"),
                 "vencimento": (b.get("maturityDate") or "")[:10],
                 "taxaCompra": taxa_do_texto(taxa_txt),
                 "taxaVenda": taxa_do_texto(b.get("redemptionProfitabilityFeeIndexerName") or ""),
