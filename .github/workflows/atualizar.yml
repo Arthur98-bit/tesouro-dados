@@ -1,0 +1,35 @@
+name: Atualizar taxas do Tesouro
+
+on:
+  schedule:
+    # Dias úteis, 9h41 e 15h41 (horário de Brasília = UTC-3)
+    - cron: "41 12,18 * * 1-5"
+  workflow_dispatch: # permite rodar manualmente pela aba Actions
+
+permissions:
+  contents: write
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Gerar tesouro.json
+        run: python gerar.py
+
+      - name: Salvar no repositório (se mudou)
+        run: |
+          git config user.name "robo-tesouro"
+          git config user.email "robo-tesouro@users.noreply.github.com"
+          git add tesouro.json
+          if git diff --cached --quiet; then
+            echo "Sem mudanças."
+          else
+            git commit -m "Taxas do Tesouro: $(date -u +%Y-%m-%d)"
+            git push
+          fi
